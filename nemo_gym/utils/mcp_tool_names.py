@@ -15,6 +15,7 @@
 """Describe Hermes MCP names without changing the model-authored response."""
 
 import json
+import re
 from collections.abc import Mapping
 
 
@@ -25,14 +26,14 @@ _MAX_METADATA_BYTES = 512
 def hermes_mcp_metadata(server_names: list[str]) -> dict[str, str]:
     """Encode the complete granted MCP names for verifier-only normalization.
 
-    Hermes replaces ``-`` and ``.`` with ``_`` in server names. Refuse grants
-    whose resulting names collide rather than guessing which server ran a tool.
+    Hermes replaces non-alphanumeric characters with ``_`` in server names.
+    Refuse grants whose resulting names collide rather than guessing which server ran a tool.
     """
     if type(server_names) is not list or any(type(name) is not str or not name for name in server_names):
         raise ValueError("Hermes MCP server names must be a list of nonempty strings")
-    sanitized = [name.replace("-", "_").replace(".", "_") for name in server_names]
+    sanitized = [re.sub(r"[^A-Za-z0-9_]", "_", name) for name in server_names]
     if len(set(sanitized)) != len(server_names):
-        raise ValueError("Hermes MCP server names must be unique after replacing '-' and '.' with '_'")
+        raise ValueError("Hermes MCP server names must be unique after sanitization")
     encoded = json.dumps(server_names, separators=(",", ":"), ensure_ascii=True)
     if len(encoded.encode("utf-8")) > _MAX_METADATA_BYTES:
         raise ValueError("Hermes MCP server metadata exceeds 512 bytes")
@@ -56,7 +57,14 @@ def normalize_hermes_mcp_tool_name(name: str, metadata: Mapping[str, str] | None
     except (ValueError, TypeError) as error:
         raise ValueError("Hermes MCP server metadata must contain a JSON list of server names") from error
     hermes_mcp_metadata(server_names)
-    for server in sorted(server_names, key=len, reverse=True):
+    if len(name) == 64 and re.search(r"_[0-9a-f]{8}$", name):
+        return name
+    servers = sorted(server_names, key=len, reverse=True)
+    for server in servers:
+        prefix = "mcp__" + re.sub(r"[^A-Za-z0-9_]", "_", server) + "__"
+        if name.startswith(prefix):
+            return f"mcp__{server}__{name[len(prefix) :]}"
+    for server in servers:
         prefix = "mcp_" + server.replace("-", "_").replace(".", "_") + "_"
         if name.startswith(prefix):
             return f"mcp__{server}__{name[len(prefix) :]}"

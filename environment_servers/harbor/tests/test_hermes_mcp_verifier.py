@@ -7,13 +7,14 @@ from environment_servers.harbor.tests.conftest import agent_response, make_serve
 from nemo_gym.utils import hermes_mcp_metadata
 
 
-async def test_hermes_verification_copy_preserves_returned_model_tool_names(tmp_path, monkeypatch):
+@pytest.mark.parametrize("authored_name", ["mcp_claw_media_v1_read", "mcp__claw_media_v1__read"])
+async def test_hermes_verification_copy_preserves_returned_model_tool_names(tmp_path, monkeypatch, authored_name):
     server, task, _, _ = make_server(tmp_path, monkeypatch)
     response = agent_response().model_dump(mode="json")
-    response["metadata"] = hermes_mcp_metadata(["claw", "claw_media"])
+    response["metadata"] = hermes_mcp_metadata(["claw", "claw-media.v1"])
     response["output"].insert(
         0,
-        {"type": "function_call", "id": "tool1", "call_id": "tool1", "name": "mcp_claw_media_read", "arguments": "{}"},
+        {"type": "function_call", "id": "tool1", "call_id": "tool1", "name": authored_name, "arguments": "{}"},
     )
     server.server_client.turn_response = response
     seen = {}
@@ -35,9 +36,9 @@ async def test_hermes_verification_copy_preserves_returned_model_tool_names(tmp_
     assert result.failure is None
     assert result.result.reward == 1.0
     assert result.result.mask_sample is False
-    assert seen == {"export": "mcp__claw_media__read", "verify": "mcp__claw_media__read"}
-    assert result.result.response.output[0].name == "mcp_claw_media_read"
-    assert response["output"][0]["name"] == "mcp_claw_media_read"
+    assert seen == {"export": "mcp__claw-media.v1__read", "verify": "mcp__claw-media.v1__read"}
+    assert result.result.response.output[0].name == authored_name
+    assert response["output"][0]["name"] == authored_name
 
 
 async def test_invalid_hermes_metadata_refuses_before_export_or_verification(tmp_path, monkeypatch):
