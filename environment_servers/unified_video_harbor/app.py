@@ -14,7 +14,8 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
-from pydantic import Field, PrivateAttr, model_validator
+from fastapi.exceptions import RequestValidationError
+from pydantic import Field, PrivateAttr, ValidationError, model_validator
 
 from environment_servers.harbor.app import (
     HarborEnvironmentServer,
@@ -297,7 +298,14 @@ class UnifiedVideoHarborServer(_VideoTaskHarbor):
         return request
 
     async def run_legacy(self, row: dict[str, Any]) -> dict[str, Any]:
-        """Run NRL's flat training row through real Harbor sessions, verification and cleanup."""
+        """Accept episode requests and strict flat rows on the shared run route."""
+        if "episode_id" in row and "task" in row:
+            try:
+                request = UnifiedVideoEpisodeRequest.model_validate(row)
+            except ValidationError as error:
+                raise RequestValidationError(error.errors(include_url=False)) from None
+            response = await self.run_request(request)
+            return response.model_dump(mode="json")
         try:
             request = self._episode_request_from_row(row)
             pinned = await self._resolve_task(request.task.task_id, request.task.task_input.task_data)

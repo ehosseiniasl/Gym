@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 
 from environment_servers.harbor.app import HarborEnvironmentServer
 from environment_servers.harbor.tests.conftest import FakeSandbox, episode, make_client, make_server
@@ -18,14 +19,19 @@ from environment_servers.harbor.verifier import (
     VERIFIER_UNAVAILABLE_KIND,
     parse_reward_file,
 )
+from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServer
+from environment_servers.single_agent_turn_legacy.tests.test_app import _agent_response
 from environment_servers.unified_video_harbor.app import (
     UnifiedVideoEpisodeRequest,
+    UnifiedVideoEpisodeResponse,
+    UnifiedVideoEpisodeResult,
     UnifiedVideoHarborConfig,
     UnifiedVideoHarborServer,
     _VideoTaskHarbor,
 )
 from nemo_gym.core import NgFailureEvent
-from nemo_gym.data.tasks.harbor import HarborMCPServer
+from nemo_gym.data.tasks.harbor import HarborMCPServer, load_task, materialize_task
+from nemo_gym.rollouts.rollout_collection import _episode_request_body
 from nemo_gym.sandbox import SandboxExecResult
 
 
@@ -47,6 +53,143 @@ def test_native_lifecycle_methods_are_inherited():
     assert UnifiedVideoHarborServer.run_request is HarborEnvironmentServer.run_request
     for name in ("_prepare_workdir", "_task_tool_accesses", "_seed"):
         assert getattr(_VideoTaskHarbor, name) is getattr(HarborEnvironmentServer, name)
+
+
+@pytest.mark.parametrize("harness", ["opencode", "codex", "hermes"])
+def test_run_http_accepts_collector_episode_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    server, task = unified(tmp_path, monkeypatch)
+    server.config.harness_agents[harness] = server.config.agent_server.model_copy(update={"name": harness})
+    row = episode(task).task.model_dump(mode="json")
+    row["task_input"]["harness"] = harness
+    row.update(_ng_rollout_id="http-episode", _ng_model_sampling={"temperature": 0.7}, _ng_skip_token_capture=True)
+    body = _episode_request_body(row)
+    assert "_unified_video_task" not in row and "_unified_video_task" not in body
+    replies: list[dict] = []
+
+    async def run_request(
+        self: UnifiedVideoHarborServer, request: UnifiedVideoEpisodeRequest
+    ) -> UnifiedVideoEpisodeResponse:
+        assert self is server
+        assert request.task.task_id.model_dump(mode="json") == row["task_id"]
+        assert request.task.task_input.model_dump(mode="json") == row["task_input"]
+        assert request.harness == request.task.task_input.harness == harness
+        assert self.agent_server_for_episode(request).name == harness
+        restored = UnifiedVideoEpisodeRequest.model_validate(
+            {"episode_id": body["episode_id"], "task": request.task.model_dump(mode="json")}
+        )
+        assert self.agent_server_for_episode(restored).name == harness
+        assert request.model_sampling.temperature == 0.7 and request.skip_token_capture is True
+        response = UnifiedVideoEpisodeResponse(
+            episode_id=request.episode_id,
+            task_id=request.task.task_id,
+            result=UnifiedVideoEpisodeResult(
+                reward=0.25,
+                responses_create_params=request.task.task_input.responses_create_params,
+                response=_agent_response(),
+                task_source=server.config.agent_server.name,
+                harness=harness,
+                harness_agent_ref=self.agent_server_for_episode(request),
+            ),
+        )
+        replies.append(response.model_dump(mode="json"))
+        return response
+
+    monkeypatch.setattr(UnifiedVideoHarborServer, "run_request", run_request)
+    response = TestClient(server.setup_webserver()).post("/run", json=body)
+    assert response.status_code == 200, response.text
+    assert response.json() == replies[0]
+    assert response.json()["result"]["harness_agent_ref"]["name"] == harness
+
+
+@pytest.mark.parametrize("invalid", [{"task": {}}, {"harness": "codex"}])
+def test_run_http_rejects_malformed_episode_before_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: dict[str, object]
+) -> None:
+    server, task = unified(tmp_path, monkeypatch)
+    row = episode(task).task.model_dump(mode="json")
+    row["task_input"]["harness"] = "hermes"
+    row["_ng_rollout_id"] = "invalid-episode"
+    body = _episode_request_body(row) | invalid
+
+    async def run_request(
+        self: UnifiedVideoHarborServer, request: UnifiedVideoEpisodeRequest
+    ) -> UnifiedVideoEpisodeResponse:
+        pytest.fail("Invalid episode reached the backend")
+
+    monkeypatch.setattr(UnifiedVideoHarborServer, "run_request", run_request)
+    response = TestClient(server.setup_webserver()).post("/run", json=body)
+    assert response.status_code == 422
+    assert isinstance(response.json()["detail"], list)
+
+
+def test_run_http_preserves_episode_backend_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server, task = unified(tmp_path, monkeypatch)
+    row = episode(task).task.model_dump(mode="json") | {"_ng_rollout_id": "backend-error"}
+
+    async def run_request(
+        self: UnifiedVideoHarborServer, request: UnifiedVideoEpisodeRequest
+    ) -> UnifiedVideoEpisodeResponse:
+        raise ValueError("Backend execution failed")
+
+    monkeypatch.setattr(UnifiedVideoHarborServer, "run_request", run_request)
+    response = TestClient(server.setup_webserver(), raise_server_exceptions=False).post(
+        "/run", json=_episode_request_body(row)
+    )
+    assert response.status_code == 500
+
+
+def test_run_http_preserves_strict_flat_row_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server, original_task = unified(tmp_path, monkeypatch)
+    folder = tmp_path / "datasets" / "ds" / "hello"
+    metadata = {"prompt_sha256": hashlib.sha256(original_task.instruction.encode()).hexdigest()}
+    (folder / "task_data.json").write_text(json.dumps({"verifier_metadata": metadata}))
+    task = load_task(folder)
+    config = UnifiedVideoHarborConfig.model_validate(
+        server.config.model_dump()
+        | {
+            "agent_server": {"type": "responses_api_agents", "name": "claweval_agent"},
+            "harness_agents": {},
+            "tasksets": {"claweval_agent": {"folder": str(folder.parent), "tasks": {"hello": task.digest}}},
+        }
+    )
+    server = UnifiedVideoHarborServer(config=config, server_client=make_client())
+    row = {
+        "task_source": "claweval_agent",
+        "verifier_metadata": metadata,
+        "_unified_video_task": materialize_task(task, "claweval_agent").model_dump(mode="json", exclude_unset=True),
+        "responses_create_params": {"input": [{"role": "user", "content": task.instruction}]},
+    }
+    replies: list[UnifiedVideoEpisodeResponse] = []
+
+    async def run_request(
+        self: UnifiedVideoHarborServer, request: UnifiedVideoEpisodeRequest
+    ) -> UnifiedVideoEpisodeResponse:
+        response = UnifiedVideoEpisodeResponse(
+            episode_id=request.episode_id,
+            task_id=request.task.task_id,
+            result=UnifiedVideoEpisodeResult(
+                reward=0.25,
+                responses_create_params=request.task.task_input.responses_create_params,
+                response=_agent_response(),
+                task_source="claweval_agent",
+            ),
+        )
+        replies.append(response)
+        return response
+
+    monkeypatch.setattr(UnifiedVideoHarborServer, "run_request", run_request)
+    client = TestClient(server.setup_webserver())
+    response = client.post("/run", json=row)
+    assert response.status_code == 200, response.text
+    expected = SingleAgentTurnLegacyEnvironmentServer._legacy_result(server, replies[0])
+    expected.update(responses_create_params=row["responses_create_params"], verifier_metadata=metadata)
+    expected["task_source"] = "claweval_agent"
+    assert response.json() == expected
+    assert "episode_id" not in response.json()
+    invalid = client.post("/run", json=row | {"verifier_metadata": {}})
+    assert invalid.status_code == 422 and len(replies) == 1
 
 
 @pytest.mark.parametrize("harness", ["opencode", "codex", "hermes"])
