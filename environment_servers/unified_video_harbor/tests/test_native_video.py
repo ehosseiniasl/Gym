@@ -30,8 +30,9 @@ from environment_servers.unified_video_harbor.app import (
     _VideoTaskHarbor,
 )
 from nemo_gym.core import NgFailureEvent
+from nemo_gym.core.harness_routing import HarnessRoutingMetadata
 from nemo_gym.data.tasks.harbor import HarborMCPServer, load_task, materialize_task
-from nemo_gym.rollouts.rollout_collection import _episode_request_body
+from nemo_gym.rollouts.rollout_collection import _episode_record, _episode_request_body
 from nemo_gym.sandbox import SandboxExecResult
 
 
@@ -50,7 +51,6 @@ def unified(tmp_path, monkeypatch):
 
 
 def test_native_lifecycle_methods_are_inherited():
-    assert UnifiedVideoHarborServer.run_request is HarborEnvironmentServer.run_request
     for name in ("_prepare_workdir", "_task_tool_accesses", "_seed"):
         assert getattr(_VideoTaskHarbor, name) is getattr(HarborEnvironmentServer, name)
 
@@ -225,7 +225,7 @@ async def test_native_measured_grades_unchanged(
     server, task = unified(tmp_path, monkeypatch)
     task.task_data["video_source"] = "claweval_agent"
     (tmp_path / "reward.json").write_text(json.dumps({"reward": reward, "details": {"reason": "graded output"}}))
-    rewards, problem = parse_reward_file(tmp_path, precedence="json", non_numeric="ignore")
+    rewards, problem = parse_reward_file(tmp_path)
     assert rewards == {"reward": reward} and problem is None
     result = server._score(
         task,
@@ -296,6 +296,9 @@ async def test_actual_native_session_lifecycle_adds_only_explicit_identity(tmp_p
     server, task = unified(tmp_path, monkeypatch)
     request = UnifiedVideoEpisodeRequest.model_validate(episode(task).model_dump(mode="json") | {"harness": harness})
     route = server._route(request)
+    server.server_client.turn_response = (
+        _agent_response().model_copy(update={"metadata": {"executed_harness": harness}}).model_dump(mode="json")
+    )
     sandbox = FakeSandbox()
 
     async def create(task, workdir, *, episode_key=None):
@@ -316,6 +319,76 @@ async def test_actual_native_session_lifecycle_adds_only_explicit_identity(tmp_p
     assert "/v1/agent_sessions" in paths
     assert any(path.endswith("/v1/responses") for path in paths)
     assert any(path.endswith("/close") for path in paths)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["opencode", "codex", "hermes"])
+@pytest.mark.parametrize("wrong_bridge", [False, True])
+async def test_group_route_checks_actual_bridge_before_native_grading(tmp_path, monkeypatch, harness, wrong_bridge):
+    server, task = unified(tmp_path, monkeypatch)
+    server.config.require_harness_routing = True
+    selected = ("opencode", "codex", "hermes").index(harness)
+    routing = HarnessRoutingMetadata(
+        benchmark="AVB",
+        dataset="native",
+        env=server.config.name,
+        task_type="agentic",
+        group_index=selected,
+        group_id="stable-prompt-group",
+    ).select()
+    row = episode(task).task.model_dump(mode="json") | {"_ng_rollout_id": "route-test"}
+    row["task_input"]["harness_routing"] = routing.model_dump(mode="json")
+    request = UnifiedVideoEpisodeRequest.model_validate(_episode_request_body(row))
+    executed = "hermes" if harness != "hermes" else "opencode"
+    if not wrong_bridge:
+        executed = harness
+    server.server_client.turn_response = (
+        _agent_response().model_copy(update={"metadata": {"executed_harness": executed}}).model_dump(mode="json")
+    )
+    route = server._route(request)
+    sandbox = FakeSandbox()
+
+    async def create(task, workdir, *, episode_key=None):
+        sandbox.created_in(workdir)
+        return sandbox
+
+    monkeypatch.setattr(route, "_create_sandbox", create)
+    response = await server.run_request(request)
+    record = _episode_record(response.model_dump(mode="json"))
+    assert sandbox.stopped
+    assert response.harness_routing.group_id == "stable-prompt-group"
+    assert response.harness_routing.selected_harness == harness
+    if wrong_bridge:
+        assert response.result is None and response.failure.stage == "agent"
+        assert response.failure.partial_response.metadata["executed_harness"] == executed
+        assert response.harness_routing.executed_harness is None
+        assert "reward" not in record and record["_ng_failure_stage"] == "agent"
+        legacy = SingleAgentTurnLegacyEnvironmentServer._legacy_result(server, response)
+        assert legacy["mask_sample"] is True and "reward" not in legacy
+        assert not any("test.sh" in call["command"] for call in sandbox.execs)
+    else:
+        assert response.failure is None and response.result.reward == 1.0
+        assert response.harness_routing.executed_harness == harness
+        assert response.result.harness_routing == response.harness_routing
+        assert record["reward"] == 1.0 and record["mask_sample"] is False
+    assert record["harness_routing"] == response.harness_routing.model_dump(mode="json")
+
+
+def test_standalone_collector_binds_group_once_without_changing_prepared_row(tmp_path, monkeypatch):
+    _, task = unified(tmp_path, monkeypatch)
+    row = episode(task).task.model_dump(mode="json") | {"_ng_rollout_id": "first-replica"}
+    row["task_input"]["harness_routing"] = (
+        HarnessRoutingMetadata(benchmark="Claw", dataset="native", env="claw", task_type="agentic", group_index=1)
+        .select()
+        .model_dump(mode="json")
+    )
+    first = UnifiedVideoEpisodeRequest.model_validate(_episode_request_body(row))
+    retry = UnifiedVideoEpisodeRequest.model_validate(
+        _episode_request_body(row | {"_ng_rollout_id": "second-replica"})
+    )
+    assert first.harness_routing == retry.harness_routing
+    assert first.harness_routing.group_id == f"{row['task_id']['taskset']}:{row['task_id']['task_id']}"
+    assert row["task_input"]["harness_routing"]["group_id"] is None
 
 
 def test_typed_failure_mask_is_authoritative_without_inventing_a_grade():

@@ -297,6 +297,7 @@ def test_http_agent_session_flow_runs_codex_in_borrowed_sandbox(setup):
             assert body["usage"]["total_tokens"] == 22
             assert body["usage"]["input_tokens_details"]["cached_tokens"] == 2
             assert body["metadata"]["harness_execution"] == "sandbox"
+            assert body["metadata"]["executed_harness"] == "codex"
             assert "_ng_agent_observations" not in body
             payload = json.loads(sandbox.files[f"{sandbox.directory}/input.json"])
             assert payload["prompt"] == "Fix the code"

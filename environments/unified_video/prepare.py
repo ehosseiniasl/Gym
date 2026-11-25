@@ -253,7 +253,7 @@ def component_config(
                     "sandbox_provider": provider_ref,
                     "tasksets": {
                         taskset: taskset_mapping(prepared.tasks, prepared.folder)
-                        for taskset in CLAW_HARNESS_TASKSETS.values()
+                        for taskset in (CLAW, *CLAW_HARNESS_TASKSETS.values())
                     },
                     "task_mcp_grants": "required",
                     "cleanup_timeout_seconds": 180,
@@ -368,7 +368,7 @@ def prepare(
     stage_only: bool = False,
     reuse_staged: bool = False,
 ) -> Path:
-    """Stage ClawEval once and emit a materialized task per harness, preserving other rows unchanged.
+    """Stage each ClawEval task once, preserving all original dataset sampling weights.
 
     Agentic-VBench uses its stock Harbor entry and DSS materialization recipe. This preparer does not
     interpret its rows, stage its tasks, build its images, or replace its judge.
@@ -487,18 +487,15 @@ def prepare(
             continue
         task = bindings[_row_identity(row)]
         params = row["responses_create_params"]
-        for harness, taskset in CLAW_HARNESS_TASKSETS.items():
-            materialized = materialize_task(task, taskset).model_dump(mode="json", exclude_unset=True)
-            task_input = materialized["task_input"]
-            task_input["harness"] = harness
-            turns = task_input.get("turns", [])
-            if len(turns) != 1 or not isinstance(turns[0].get("responses_create_params"), dict):
-                raise ValueError("Claw tasks require exactly one native turn")
-            turns[0]["responses_create_params"].update(
-                {key: value for key, value in params.items() if key in ModelCallSampling.model_fields}
-            )
-            # The stock collector sends only task_id/task_input; original metadata stays on the dataset row.
-            converted.append(row | materialized)
+        materialized = materialize_task(task, CLAW).model_dump(mode="json", exclude_unset=True)
+        task_input = materialized["task_input"]
+        turns = task_input.get("turns", [])
+        if len(turns) != 1 or not isinstance(turns[0].get("responses_create_params"), dict):
+            raise ValueError("Claw tasks require exactly one native turn")
+        turns[0]["responses_create_params"].update(
+            {key: value for key, value in params.items() if key in ModelCallSampling.model_fields}
+        )
+        converted.append(row | materialized)
     row_path = output / "train.jsonl"
     row_path.write_text("".join(json.dumps(row) + "\n" for row in converted))
     config = {
@@ -506,7 +503,7 @@ def prepare(
         "results_dir": str((output / "results").resolve()),
         "environment_routing_mode": "agent",
         "environment_server_routes": {
-            taskset: "claweval_environment_server" for taskset in CLAW_HARNESS_TASKSETS.values()
+            taskset: "claweval_environment_server" for taskset in (CLAW, *CLAW_HARNESS_TASKSETS.values())
         },
     }
     config.update(
@@ -528,7 +525,7 @@ def prepare(
                 "input_sha256": input_sha256,
                 "rows": dict(Counter(row["task_source"] for row in converted)),
                 "source_rows": dict(Counter(row["task_source"] for row in rows)),
-                "native_tasksets": list(CLAW_HARNESS_TASKSETS.values()),
+                "native_tasksets": [CLAW],
                 "launcher": str(launcher),
                 "output_sha256": hashlib.sha256(row_path.read_bytes()).hexdigest(),
             },

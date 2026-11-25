@@ -607,6 +607,7 @@ def test_http_session_flow_runs_opencode_in_borrowed_sandbox(setup, output_budge
         assert result.status_code == 200, result.text
         body = result.json()
         assert body["status"] == "completed"
+        assert body["metadata"]["executed_harness"] == "opencode"
         assert [item["type"] for item in body["output"]] == [
             "reasoning",
             "function_call",

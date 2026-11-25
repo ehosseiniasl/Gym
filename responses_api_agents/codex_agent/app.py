@@ -1583,6 +1583,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
             usage=response_usage,
             metadata={
                 "harness_execution": "sandbox",
+                "executed_harness": "codex",
                 **({"harness_hostname": runtime.hostname, "harness_pid": str(runtime.pid)} if runtime else {}),
                 "codex_version": self.config.codex_version,
                 AGENT_TIMEOUT_METADATA_KEY: str(timeout),

@@ -93,7 +93,7 @@ def test_prepare_client_selection_restores_host_environment(monkeypatch):
     assert "DOCKER_CERT_PATH" not in os.environ
 
 
-def test_stage_once_and_typed_harness_rows_preserve_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_stage_once_preserves_one_prompt_per_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Load the real Harbor task/config models only for this preparation integration case.
     from environment_servers.harbor.tests.conftest import make_client
     from environment_servers.unified_video_harbor.app import (
@@ -190,16 +190,16 @@ def test_stage_once_and_typed_harness_rows_preserve_sources(tmp_path: Path, monk
     converted = [json.loads(line) for line in output.read_text().splitlines()]
     assert converted[0] == rows[0]
     assert converted[-1] == rows[2]
-    assert len(converted) == 5
+    assert len(converted) == 3
     assert prepared_calls == [staged.parent / CLAW]
-    variants, original = converted[1:4], rows[1]
-    assert [row["task_id"]["taskset"] for row in variants] == list(module.CLAW_HARNESS_TASKSETS.values())
-    for derived, harness in zip(variants, module.CLAW_HARNESS_TASKSETS, strict=True):
+    variants, original = converted[1:2], rows[1]
+    assert [row["task_id"]["taskset"] for row in variants] == [CLAW]
+    for derived in variants:
         assert derived["responses_create_params"] == original["responses_create_params"]
         assert derived["verifier_metadata"] == original["verifier_metadata"]
         assert derived["task_source"] == original["task_source"]
         assert "_unified_video_task" not in derived
-        assert derived["task_input"]["harness"] == harness
+        assert "harness" not in derived["task_input"]
         assert derived["task_id"]["task_id"] == claw_task["task_id"]
         assert "harness" not in derived["task_input"]["task_data"]
         assert "responses_create_params" not in derived["task_input"]
@@ -215,7 +215,7 @@ def test_stage_once_and_typed_harness_rows_preserve_sources(tmp_path: Path, monk
     assert all(row["task_input"]["task_data"] == variants[0]["task_input"]["task_data"] for row in variants)
     config = yaml.safe_load((output.parent / "gym_config.yaml").read_text())
     assert config["environment_server_routes"] == {
-        taskset: "claweval_environment_server" for taskset in module.CLAW_HARNESS_TASKSETS.values()
+        taskset: "claweval_environment_server" for taskset in (CLAW, *module.CLAW_HARNESS_TASKSETS.values())
     }
     assert "agentic_vbench_agent" not in config and "agentic_vbench_environment_server" not in config
     registration = config[CLAW]["responses_api_agents"]["opencode_agent"]["datasets"][0]
@@ -228,14 +228,29 @@ def test_stage_once_and_typed_harness_rows_preserve_sources(tmp_path: Path, monk
     parsed = UnifiedVideoHarborConfig.model_validate(values | {"name": "claw", "host": "127.0.0.1", "port": 8000})
     assert set(parsed.harness_agents) == {"opencode", "codex", "hermes"}
     assert parsed.task_mcp_grants == "required"
-    assert set(parsed.tasksets) == set(module.CLAW_HARNESS_TASKSETS.values())
+    assert set(parsed.tasksets) == {CLAW, *module.CLAW_HARNESS_TASKSETS.values()}
     assert all(mapping.folder == staged.parent / CLAW for mapping in parsed.tasksets.values())
     server = UnifiedVideoHarborServer(config=parsed, server_client=make_client())
     routing = SimpleNamespace(
         environment_server_routes=config["environment_server_routes"], environment_routing_mode="agent"
     )
     try:
-        for index, (row, harness) in enumerate(zip(variants, module.CLAW_HARNESS_TASKSETS, strict=True)):
+        from nemo_gym.core.harness_routing import annotate_prompt_groups
+
+        routed = annotate_prompt_groups(
+            variants,
+            sources={
+                CLAW: {
+                    "benchmark": "Claw",
+                    "dataset": "native",
+                    "env": "claweval_environment_server",
+                    "task_type": "agentic",
+                }
+            },
+            routing_seed=0,
+        )
+        for index, row in enumerate(routed):
+            harness = row["harness_routing"]["selected_harness"]
             numbered = row | {collector.TASK_INDEX_KEY_NAME: index, collector.ROLLOUT_INDEX_KEY_NAME: 0}
             assert collector._environment_server_for_config_row(numbered, routing) == "claweval_environment_server"
             body = collector._episode_request_body(numbered)

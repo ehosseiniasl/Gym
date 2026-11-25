@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Select session harnesses for digest-bound ClawEval tasks."""
+"""Select prompt-group harnesses for digest-bound AVB and ClawEval tasks."""
 
 from __future__ import annotations
 
@@ -30,11 +30,13 @@ from nemo_gym.core import (
     EpisodeId,
     MaterializedTask,
     ModelCallSampling,
+    NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     maybe_rollout_id_from_run_body,
     model_sampling_from_run_body,
     skips_token_capture,
 )
+from nemo_gym.core.harness_routing import HarnessRoutingMetadata
 from nemo_gym.data.tasks.harbor import HarborTask, HarborTaskInput, materialize_task
 from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.server_runtime import CleanupContext
@@ -46,31 +48,46 @@ LOGGER = logging.getLogger(__name__)
 
 class UnifiedVideoHarborConfig(HarborEnvironmentServerConfig):
     harness_agents: dict[str, AgentServerRef] = Field(default_factory=dict)
+    require_harness_routing: bool = False
 
 
 class UnifiedVideoTaskInput(HarborTaskInput):
     # Native EnvironmentParticipant checkpoints the task, so retain the selected route
     # there too. This field never enters the digest-covered task_data or model prompt.
     harness: str | None = None
+    harness_routing: HarnessRoutingMetadata | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="before")
     @classmethod
     def accept_flat_task_input(cls, value: object) -> object:
         # Extend the native envelope explicitly: its flat-field validator would
         # otherwise fold this checkpoint routing key into digest-covered task_data.
-        if not isinstance(value, Mapping) or "harness" not in value:
+        if not isinstance(value, Mapping) or not ({"harness", "harness_routing"} & value.keys()):
             return super().accept_flat_task_input(value)
         values = dict(value)
-        harness = values.pop("harness")
-        return super().accept_flat_task_input(values) | {"harness": harness}
+        route = {name: values.pop(name) for name in ("harness", "harness_routing") if name in values}
+        return super().accept_flat_task_input(values) | route
 
 
 class UnifiedVideoEpisodeRequest(HarborEpisodeRequest):
     task: MaterializedTask[UnifiedVideoTaskInput]
     harness: str | None = None
+    harness_routing: HarnessRoutingMetadata | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def preserve_checkpoint_route(self) -> UnifiedVideoEpisodeRequest:
+        saved_routing = self.task.task_input.harness_routing
+        if self.harness_routing is not None and saved_routing is not None and self.harness_routing != saved_routing:
+            raise ValueError("Request and checkpoint harness routing disagree")
+        routing = self.harness_routing if self.harness_routing is not None else saved_routing
+        if routing is not None:
+            if routing.task_type != "agentic":
+                raise ValueError("Harbor harness routing requires an agentic task")
+            self.harness_routing = routing.select()
+            self.task.task_input.harness_routing = self.harness_routing
+            if self.harness is not None and self.harness != self.harness_routing.selected_harness:
+                raise ValueError("Request harness differs from its prompt-group selection")
+            self.harness = self.harness_routing.selected_harness
         saved = self.task.task_input.harness
         if self.harness is not None and saved is not None and self.harness != saved:
             raise ValueError("Request and checkpoint harness disagree")
@@ -83,14 +100,41 @@ class UnifiedVideoEpisodeResult(HarborEpisodeResult):
     task_source: str
     harness: str | None = None
     harness_agent_ref: AgentServerRef | None = None
+    harness_routing: HarnessRoutingMetadata | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class UnifiedVideoEpisodeResponse(HarborEpisodeResponse):
     result: UnifiedVideoEpisodeResult | None = None
+    harness_routing: HarnessRoutingMetadata | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class _VideoTaskHarbor(HarborEnvironmentServer):
     """Native lifecycle/scoring, with only the video datasets' ungraded failure rule."""
+
+    _expected_harness: str | None = PrivateAttr(default=None)
+
+    async def _activate_agent_session(
+        self,
+        request: HarborEpisodeRequest,
+        handle: Any,
+        responses_create_params: Any,
+        progress: Any,
+        *,
+        activation: int | None = None,
+    ) -> NeMoGymResponse:
+        response = await super()._activate_agent_session(
+            request, handle, responses_create_params, progress, activation=activation
+        )
+        if self._expected_harness is not None:
+            executed = (response.metadata or {}).get("executed_harness")
+            if executed != self._expected_harness:
+                raise self._failure(
+                    stage="agent",
+                    terminal=True,
+                    failure_reason="Responding agent bridge differs from the selected harness",
+                    partial_response=response,
+                )
+        return response
 
     def _score(
         self,
@@ -138,10 +182,15 @@ class UnifiedVideoHarborServer(_VideoTaskHarbor):
     config: UnifiedVideoHarborConfig
     request_model = UnifiedVideoEpisodeRequest
     response_model = UnifiedVideoEpisodeResponse
-    _routes: dict[str, _VideoTaskHarbor] = PrivateAttr(default_factory=dict)
+    _routes: dict[tuple[str | None, str], _VideoTaskHarbor] = PrivateAttr(default_factory=dict)
 
     def agent_server_for_episode(self, request: HarborEpisodeRequest) -> AgentServerRef:
         harness = request.harness if isinstance(request, UnifiedVideoEpisodeRequest) else None
+        if isinstance(request, UnifiedVideoEpisodeRequest) and self.config.require_harness_routing:
+            if request.harness_routing is None or request.harness_routing.group_id is None:
+                raise HTTPException(422, "A checkpointed prompt-group harness route is required")
+            if request.harness_routing.env != self.config.name:
+                raise HTTPException(422, "Harness routing must name the actual environment")
         if harness is None:
             return self.config.agent_server
         if harness not in self.config.harness_agents:
@@ -149,21 +198,42 @@ class UnifiedVideoHarborServer(_VideoTaskHarbor):
         return self.config.harness_agents[harness]
 
     def _new_route(self, agent: AgentServerRef) -> _VideoTaskHarbor:
-        values = self.config.model_dump(exclude={"harness_agents"})
+        values = self.config.model_dump(exclude={"harness_agents", "require_harness_routing"})
         values["agent_server"] = agent.model_dump()
         route = _VideoTaskHarbor(
             config=HarborEnvironmentServerConfig.model_validate(values), server_client=self.server_client
         )
         # One front-end owns one native admission limit and one duplicate-owner set.
-        # run_request remains the original native method; run() delegates below it.
+        # The native lifecycle remains responsible for execution and cleanup.
         route._active = self._active
         return route
 
     def _route(self, request: HarborEpisodeRequest) -> _VideoTaskHarbor:
         agent = self.agent_server_for_episode(request)
-        if agent.name not in self._routes:
-            self._routes[agent.name] = self._new_route(agent)
-        return self._routes[agent.name]
+        harness = request.harness if isinstance(request, UnifiedVideoEpisodeRequest) else None
+        key = (harness, agent.name)
+        if key not in self._routes:
+            self._routes[key] = self._new_route(agent)
+            self._routes[key]._expected_harness = harness
+        return self._routes[key]
+
+    async def run_request(self, request: UnifiedVideoEpisodeRequest) -> UnifiedVideoEpisodeResponse:
+        response = await super().run_request(request)
+        routing = request.harness_routing
+        if routing is not None:
+            agent_response = (
+                response.result.response
+                if response.result is not None
+                else (response.failure.partial_response if response.failure is not None else None)
+            )
+            executed = (agent_response.metadata or {}).get("executed_harness") if agent_response is not None else None
+            if response.failure is not None and executed != routing.selected_harness:
+                executed = None
+            stamped = routing.with_execution(executed)
+            response.harness_routing = stamped
+            if response.result is not None:
+                response.result.harness_routing = stamped
+        return response
 
     async def episode_timeout_seconds(self, request: HarborEpisodeRequest) -> float | None:
         return await self._route(request).episode_timeout_seconds(request)

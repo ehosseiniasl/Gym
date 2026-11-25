@@ -2751,6 +2751,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             parallel_tool_calls=body.parallel_tool_calls,
             metadata={
                 "harness_execution": "sandbox",
+                "executed_harness": "opencode",
                 "opencode_version": self.config.opencode_version,
                 **(
                     {

@@ -514,6 +514,7 @@ class TestSanity:
         assert runner_input["model_base_url"] == f"http://model-server:1/ng-rollout/{seed.episode_id.capture_key}/v1"
         assert runner_input["user_message"] == "fix bug"
         assert response.metadata["harness_execution"] == "sandbox"
+        assert response.metadata["executed_harness"] == "hermes"
 
     async def test_activation_configures_granted_mcp_servers(self, monkeypatch) -> None:
         tool_call = {

@@ -818,6 +818,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
             **(response.metadata or {}),
             **mcp_metadata,
             "harness_execution": "sandbox",
+            "executed_harness": "hermes",
             AGENT_TIMEOUT_METADATA_KEY: str(timeout),
         }
         if timed_out or response.metadata.get("stop_reason") == "wall_time":
