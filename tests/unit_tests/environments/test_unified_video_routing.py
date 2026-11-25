@@ -180,10 +180,13 @@ def test_stock_opencode_yaml_uses_effective_defaults_without_changing_original_b
         ("codex", "codex_version", "0.144.3"),
         ("codex", "model", "another-model"),
         ("codex", "model_server", {"type": "responses_api_models", "name": "another_model_server"}),
+        ("codex", "token_id_capture", False),
         ("hermes", "context_length", 131072),
         ("hermes", "max_tokens", 4096),
         ("hermes", "max_turns", 32),
         ("hermes", "model", "another-model"),
+        ("hermes", "token_id_capture", False),
+        ("hermes", "chat_template_kwargs_enabled", False),
     ],
 )
 def test_existing_harness_cannot_silently_change_requested_model_or_budgets(harness, field, value):

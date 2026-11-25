@@ -29,7 +29,7 @@ from environment_servers.unified_video_harbor.app import (
     UnifiedVideoHarborServer,
     _VideoTaskHarbor,
 )
-from nemo_gym.core import NgFailureEvent
+from nemo_gym.core import ModelCallSampling, NgFailureEvent, encode_model_sampling
 from nemo_gym.core.harness_routing import HarnessRoutingMetadata
 from nemo_gym.data.tasks.harbor import HarborMCPServer, load_task, materialize_task
 from nemo_gym.rollouts.rollout_collection import _episode_record, _episode_request_body
@@ -339,6 +339,7 @@ async def test_group_route_checks_actual_bridge_before_native_grading(tmp_path, 
     row = episode(task).task.model_dump(mode="json") | {"_ng_rollout_id": "route-test"}
     row["task_input"]["harness_routing"] = routing.model_dump(mode="json")
     request = UnifiedVideoEpisodeRequest.model_validate(_episode_request_body(row))
+    request.model_sampling = ModelCallSampling(temperature=0.7, top_p=0.9, max_output_tokens=128)
     executed = "hermes" if harness != "hermes" else "opencode"
     if not wrong_bridge:
         executed = harness
@@ -355,6 +356,11 @@ async def test_group_route_checks_actual_bridge_before_native_grading(tmp_path, 
     monkeypatch.setattr(route, "_create_sandbox", create)
     response = await server.run_request(request)
     record = _episode_record(response.model_dump(mode="json"))
+    activation = next(call for call in server.server_client.calls if call[1].endswith("/v1/responses"))
+    assert f"/ng-sampling/{encode_model_sampling(request.model_sampling)}/" in activation[1]
+    # Standard per-model-call controls travel in middleware context, not as an
+    # unsupported total-episode max_output_tokens argument to Codex or Hermes.
+    assert activation[2]["json"].max_output_tokens is None
     assert sandbox.stopped
     assert response.harness_routing.group_id == "stable-prompt-group"
     assert response.harness_routing.selected_harness == harness

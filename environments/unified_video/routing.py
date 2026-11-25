@@ -63,7 +63,7 @@ def configure_harnesses(
                 mode="json",
                 include={"entrypoint", "token_id_capture", "num_workers", "model_server", "model", "concurrency"},
             )
-            common.update(training_model_controls=True, resources_server=None, datasets=[])
+            common.update(resources_server=None, datasets=[])
             alternatives = {
                 "codex": common
                 | {
@@ -83,8 +83,22 @@ def configure_harnesses(
             }
             config_models = {"codex": CodexAgentConfig, "hermes": HermesAgentConfig}
             required_fields = {
-                "codex": {"model_server", "model", "model_context_window", "codex_version"},
-                "hermes": {"model_server", "model", "context_length", "max_tokens", "max_turns"},
+                "codex": {
+                    "model_server",
+                    "model",
+                    "model_context_window",
+                    "codex_version",
+                    "token_id_capture",
+                },
+                "hermes": {
+                    "model_server",
+                    "model",
+                    "context_length",
+                    "max_tokens",
+                    "max_turns",
+                    "token_id_capture",
+                    "chat_template_kwargs_enabled",
+                },
             }
             refs = {"opencode": values["agent_server"]}
             for harness, agent_config in alternatives.items():
