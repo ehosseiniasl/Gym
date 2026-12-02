@@ -14,6 +14,9 @@ turn loop records as a failed turn.
 
 import logging
 import shlex
+import stat
+import tempfile
+from pathlib import Path
 
 from environment_servers.harbor.entrypoint import HealthcheckFailed
 from environment_servers.harbor.session import HarborSession
@@ -127,11 +130,32 @@ class HarborStepsMixin:
                 STEP_WORKDIR_FAILED_KIND,
                 f"step {turn.name!r} workdir/ could not be merged into {session.workdir}: {exc}",
             ) from exc
+        for relative, raw in getattr(self, "_workdir_overlays", {}).get(session.taskset, {}).items():
+            # Normal workdir upload already replaces links for shipped entries. An
+            # overlay cannot introduce a new path outside that task's shipped tree.
+            if not (source / relative).is_file():
+                raise StepPrepareError(
+                    STEP_WORKDIR_FAILED_KIND, f"Deployment helper {relative!r} is not shipped by this step"
+                )
+            # Preserve the shipped helper's mode, even when this server uses
+            # umask 077 and a later step runs as a different task user.
+            with tempfile.TemporaryDirectory(prefix="nemo-gym-workdir-overlay-") as temporary:
+                pinned = Path(temporary) / "helper"
+                pinned.write_bytes(raw)
+                pinned.chmod(stat.S_IMODE((source / relative).stat().st_mode))
+                await session.sandbox.upload(pinned, f"{session.workdir.rstrip('/')}/{relative}")
         if not (task.path / turn.setup_script).is_file():
             return
         script = f"{session.workdir.rstrip('/')}/{turn.setup_script.name}"
         bound = self._step_setup_timeout_s(task, turn)
-        result = await session.sandbox.exec(f"bash {shlex.quote(script)}", cwd=session.workdir, timeout_s=bound)
+        taskset = self.config.tasksets.get(session.taskset)
+        setup_env = taskset.workdir_setup_env if taskset is not None else {}
+        result = await session.sandbox.exec(
+            f"bash {shlex.quote(script)}",
+            cwd=session.workdir,
+            timeout_s=bound,
+            **({"env": setup_env} if setup_env else {}),
+        )
         if result.error_type == "timeout":
             raise StepPrepareError(
                 STEP_SETUP_FAILED_KIND,
