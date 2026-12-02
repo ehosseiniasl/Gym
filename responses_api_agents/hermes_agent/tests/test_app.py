@@ -100,6 +100,23 @@ def _mcp_access(name: str, *, required: bool = True) -> MCPToolAccess:
 
 
 class TestSanity:
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_video_input_requires_explicit_model_capability(self, enabled):
+        agent = HermesAgent(
+            config=_config(model="policy", video_input=enabled), server_client=MagicMock(spec=ServerClient)
+        )
+        body = NeMoGymResponseCreateParamsNonStreaming(
+            input=[{"role": "user", "content": [{"type": "input_video", "video_url": "file:///clip.mp4"}]}]
+        )
+        if not enabled:
+            with pytest.raises(HTTPException, match="video_input=true"):
+                agent._validate_request(body)
+        else:
+            accepted = agent._validate_request(body)
+            assert agent._conversation_params(accepted)["user_message"] == [
+                {"type": "video_url", "video_url": {"url": "file:///clip.mp4"}}
+            ]
+
     def test_construct(self) -> None:
         HermesAgent(config=_config(), server_client=MagicMock(spec=ServerClient))
 
@@ -196,6 +213,7 @@ class TestSanity:
             "sandbox_runner.py",
             "sandbox_observer.py",
             "model_kwargs.py",
+            "mcp_video.py",
         }
 
     async def test_seed_installs_hermes_when_it_does_not_import(self, monkeypatch) -> None:
@@ -243,6 +261,7 @@ class TestSanity:
             "sandbox_runner.py",
             "sandbox_observer.py",
             "model_kwargs.py",
+            "mcp_video.py",
         }
 
     @pytest.mark.parametrize(

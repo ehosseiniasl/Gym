@@ -901,6 +901,20 @@ def test_unsupported_request_is_not_silently_ignored(setup, override):
     sandbox.launch.assert_not_awaited()
 
 
+def test_video_prompt_is_rejected_before_opencode_cli_can_drop_it(setup):
+    agent, sandbox = setup
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        result = client.post(
+            "/ng-rollout/opencode-smoke-a2/v1/responses",
+            json={"input": [{"role": "user", "content": [{"type": "input_video", "video_url": "file:///video.mp4"}]}]},
+        )
+        assert result.status_code == 422, result.text
+        assert "input_video" in result.text
+        assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
+    sandbox.launch.assert_not_awaited()
+
+
 @pytest.mark.parametrize("limit", [4096, 16384])
 def test_a_nemo_rl_row_output_limit_passes_when_opencode_stays_within_it(setup, limit):
     """NeMo RL sets max_output_tokens on every row. OpenCode's own limit for each model call (4096 here) obeys it."""

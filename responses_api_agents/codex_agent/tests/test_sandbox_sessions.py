@@ -1425,6 +1425,20 @@ def test_unsupported_request_is_not_silently_ignored(setup, override):
     sandbox.launch.assert_not_awaited()
 
 
+def test_video_prompt_is_rejected_before_codex_image_attachment_staging(setup):
+    agent, sandbox = setup
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        result = client.post(
+            "/ng-rollout/codex-smoke-a2/v1/responses",
+            json={"input": [{"role": "user", "content": [{"type": "input_video", "video_url": "file:///video.mp4"}]}]},
+        )
+        assert result.status_code == 422, result.text
+        assert "input_video" in result.text
+        assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
+    sandbox.launch.assert_not_awaited()
+
+
 def test_rejected_request_does_not_consume_activation(setup):
     agent, sandbox = setup
     with TestClient(agent.setup_webserver()) as client:

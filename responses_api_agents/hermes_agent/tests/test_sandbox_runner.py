@@ -193,6 +193,8 @@ def _payload(model_base_url: str, **overrides) -> dict:
     return {
         "agent_session_id": "session",
         "chat_template_kwargs_enabled": False,
+        "video_input": False,
+        "video_max_bytes": 64 * 1024**2,
         "config_yaml": "model: policy_model\nprovider: auto\n",
         "disabled_toolsets": None,
         "enabled_toolsets": ["terminal"],

@@ -56,7 +56,7 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
     api_key = payload.get("api_key", _MODEL_API_KEY)
     config = yaml.safe_load(payload["config_yaml"]) or {}
     config.setdefault("tools", {}).setdefault("tool_search", {})["enabled"] = "off"
-    if any(
+    if payload["video_input"] or any(
         isinstance(content, list)
         for content in [payload["user_message"], *(m.get("content") for m in payload["history"])]
     ):
@@ -79,15 +79,18 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
     _use_model_server(payload["model_base_url"], api_key)
 
     try:
+        from .mcp_video import install_mcp_video_results
         from .model_kwargs import configure_model_calls
         from .sandbox_observer import SESSION_TOKEN_COUNTERS, SandboxHermesObserver
     except ImportError:
+        from mcp_video import install_mcp_video_results
         from model_kwargs import configure_model_calls
         from sandbox_observer import SESSION_TOKEN_COUNTERS, SandboxHermesObserver
     from run_agent import AIAgent
     from tools.delegate_tool_config import gateway_delegation_inline_scope
 
     if payload["mcp_servers"]:
+        install_mcp_video_results(enabled=payload["video_input"], max_bytes=payload["video_max_bytes"])
         _connect_mcp_servers(payload["required_mcp_servers"])
 
     # Hermes runs top-level delegations in the background and delivers their results between turns, which a

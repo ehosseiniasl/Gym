@@ -9705,6 +9705,34 @@ class TestCodexRequests:
         with raises(ValueError, match="requires use_completions_api=false"):
             self._server(inline_tool_output_images=True, use_completions_api=True)
 
+    def test_inline_tool_output_videos_needs_the_chat_path(self) -> None:
+        with raises(ValueError, match="requires is_responses_native=false"):
+            self._server(inline_tool_output_videos=True, is_responses_native=True)
+        with raises(ValueError, match="requires use_completions_api=false"):
+            self._server(inline_tool_output_videos=True, use_completions_api=True)
+
+    def test_video_tool_output_reaches_vllm_as_video(self) -> None:
+        server, client = self._server(**self.CODEX_FIELDS, inline_tool_output_videos=True)
+        client.create_chat_completion = AsyncMock(
+            return_value=self._completion({"role": "assistant", "content": "done", "reasoning": "r"})
+        )
+        url = "data:video/mp4;base64,Y2xpcA=="
+        output = {
+            "type": "function_call_output",
+            "call_id": self.VIEW_IMAGE_OUTPUT["call_id"],
+            "output": [{"type": "input_video", "video_url": url}],
+        }
+        response = TestClient(server.setup_webserver()).post(
+            "/v1/responses", json=self._codex_body([self.USER, self.VIEW_IMAGE_CALL, output])
+        )
+        assert response.status_code == 200, response.text
+        tool_message = next(
+            message
+            for message in client.create_chat_completion.await_args.kwargs["messages"]
+            if message["role"] == "tool"
+        )
+        assert tool_message["content"] == [{"type": "video_url", "video_url": {"url": url}}]
+
     @mark.parametrize(
         ("overrides", "content"),
         [

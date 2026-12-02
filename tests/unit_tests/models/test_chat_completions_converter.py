@@ -732,6 +732,47 @@ def test_inline_tool_output_images_leaves_other_parts_unrepresentable(inlining_c
         )
 
 
+def test_video_clip_crop_clip_tool_history_round_trips_without_changing_media_order():
+    converter = ChatCompletionsConverter(
+        return_token_id_information=False, inline_tool_output_images=True, inline_tool_output_videos=True
+    )
+    outputs = [
+        {"type": "input_video", "video_url": "data:video/mp4;base64,Y2xpcDE="},
+        {"type": "input_image", "image_url": PNG_URL, "detail": "high"},
+        {"type": "input_video", "video_url": "data:video/mp4;base64,Y2xpcDI="},
+    ]
+    params = NeMoGymResponseCreateParamsNonStreaming(
+        input=[
+            {"type": "function_call_output", "call_id": f"media_{index}", "output": [part]}
+            for index, part in enumerate(outputs)
+        ]
+    )
+    chat = converter.responses_to_chat_completion_create_params(params)
+    assert [message["content"][0]["type"] for message in chat.messages] == ["video_url", "image_url", "video_url"]
+    restored = converter.chat_completions_messages_to_responses_items(chat.messages)
+    assert [item.output[0] for item in restored] == outputs
+    assert [item.call_id for item in restored] == ["media_0", "media_1", "media_2"]
+
+
+@pytest.mark.parametrize("drop", [False, True])
+def test_video_tool_outputs_are_rejected_without_video_backend_opt_in(drop):
+    converter = ChatCompletionsConverter(return_token_id_information=False)
+    with pytest.raises(NotImplementedError, match="input_video"):
+        converter.responses_to_chat_completion_create_params(
+            _tool_output_params({"type": "input_video", "video_url": "file:///clips/one.mp4"}),
+            drop_unrepresentable_request_fields=drop,
+        )
+
+
+@pytest.mark.parametrize("field,source", [("video", "file:///one.mp4"), ("video_url", {"url": "file:///one.mp4"})])
+def test_video_tool_output_preserves_both_responses_source_spellings(field, source):
+    converter = ChatCompletionsConverter(return_token_id_information=False, inline_tool_output_videos=True)
+    chat = converter.responses_to_chat_completion_create_params(
+        _tool_output_params({"type": "input_video", field: source})
+    )
+    assert chat.messages[0]["content"] == [{"type": "video_url", "video_url": {"url": "file:///one.mp4"}}]
+
+
 def test_responses_to_chat_completion_plain_assistant_turn_omits_tool_calls(converter: ChatCompletionsConverter):
     """A plain assistant turn must not carry `tool_calls: []`.
 

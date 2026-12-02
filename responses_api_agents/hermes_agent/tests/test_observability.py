@@ -77,3 +77,27 @@ def test_normalize_hermes_messages_keeps_user_images_in_order():
         ("input_image", image_uri, "auto"),
         ("input_image", image_uri, "low"),
     ]
+
+
+def test_normalize_hermes_tool_video_and_image_observations_preserves_order():
+    video = "data:video/mp4;base64,Y2xpcA=="
+    image = "data:image/png;base64,aW1hZ2U="
+    items = normalize_hermes_messages(
+        [
+            {
+                "role": "tool",
+                "tool_call_id": "clip",
+                "content": [
+                    {"type": "text", "text": "source offset=18s"},
+                    {"type": "video_url", "video_url": {"url": video}},
+                    {"type": "image_url", "image_url": {"url": image, "detail": "high"}},
+                ],
+            }
+        ]
+    )
+    assert items[0].call_id == "clip"
+    assert items[0].output == [
+        {"type": "input_text", "text": "source offset=18s"},
+        {"type": "input_video", "video_url": video},
+        {"type": "input_image", "image_url": image, "detail": "high"},
+    ]
