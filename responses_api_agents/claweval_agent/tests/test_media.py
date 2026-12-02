@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+import hashlib
 import io
 import json
 import shutil
@@ -23,6 +24,141 @@ def test_output_byte_allowance_preserves_default_and_accepts_full_video_budget()
 def test_invalid_output_byte_allowance_is_rejected(value: str) -> None:
     with pytest.raises(ValueError, match="CLAW_MEDIA_MAX_OUTPUT_BYTES"):
         mcp_server._media_output_budget(value)
+
+
+@pytest.mark.parametrize("mode", ["native", "VIDEO", "", "unknown"])
+def test_invalid_video_output_deployment_mode_fails_before_tool_calls(monkeypatch, mode):
+    monkeypatch.setenv("CLAW_MEDIA_VIDEO_OUTPUT", mode)
+    with pytest.raises(ValueError, match="CLAW_MEDIA_VIDEO_OUTPUT"):
+        mcp_server.MediaServer()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg/ffprobe not installed")
+def test_video_resource_transfers_selected_rgb_frames_without_upscaling_or_source_mutation(tmp_path, monkeypatch):
+    encoders = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, check=True)
+    if "libx264rgb" not in encoders.stdout:
+        pytest.skip("lossless RGB video encoder is not installed")
+    monkeypatch.setattr(mcp_server, "WORKSPACE", tmp_path)
+    monkeypatch.setattr(mcp_server, "STATE_DIR", tmp_path / ".claw_tools")
+    mcp_server.STATE_DIR.mkdir()
+    monkeypatch.setenv("CLAW_MEDIA_VIDEO_OUTPUT", "video")
+    source_frames = tmp_path / "source"
+    source_frames.mkdir()
+    for index, color in enumerate([(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)], 1):
+        Image.new("RGB", (80, 48), color).save(source_frames / f"{index:03}.png")
+    source = tmp_path / "input.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-threads",
+            "1",
+            "-framerate",
+            "4",
+            "-i",
+            str(source_frames / "%03d.png"),
+            "-c:v",
+            "libx264rgb",
+            "-crf",
+            "0",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "rgb24",
+            str(source),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    original = source.read_bytes()
+    server = mcp_server.MediaServer()
+    request = {
+        "name": "ReadMedia",
+        "arguments": {
+            "path": str(source),
+            "start_time": 0.25,
+            "end_time": 0.95,
+            "fps": 4,
+            "max_frames": 3,
+            "screen_size": "1280x720",
+        },
+    }
+    reply = server.call(request)
+    assert reply["isError"] is False, reply
+    resource = reply["content"][1]
+    assert resource["type"] == "resource" and resource["resource"]["mimeType"] == "video/mp4"
+    clip = tmp_path / "transferred.mp4"
+    clip.write_bytes(base64.b64decode(resource["resource"]["blob"]))
+    assert resource["resource"]["uri"] == "urn:nemo-gym:video:" + hashlib.sha256(clip.read_bytes()).hexdigest()
+    received = tmp_path / "received"
+    received.mkdir()
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-i", str(clip), str(received / "%03d.png")],
+        check=True,
+        capture_output=True,
+    )
+    selected = sorted((mcp_server.STATE_DIR / "frames").glob("*/*.png"))
+    decoded = sorted(received.glob("*.png"))
+    assert len(selected) == len(decoded) == server.frames == reply["_meta"]["nemo.gym.video"]["frame_count"]
+    assert selected
+    for before, after in zip(selected, decoded, strict=True):
+        with Image.open(before) as expected, Image.open(after) as actual:
+            assert actual.size == expected.size == (80, 48)
+            assert actual.convert("RGB").tobytes() == expected.convert("RGB").tobytes()
+    assert source.read_bytes() == original
+    assert reply["_meta"]["nemo.gym.video"]["source_start_time_s"] == 0.25
+    capped = server.call(
+        {
+            "name": "ReadMedia",
+            "arguments": {"path": str(source), "fps": 4, "max_frames": 2, "end_time": 1},
+        }
+    )
+    assert capped["isError"] is False
+    metadata = capped["_meta"]["nemo.gym.video"]
+    assert metadata["frame_count"] == 2
+    assert metadata["requested_end_time_s"] == 1
+    assert metadata["source_end_time_s"] == metadata["clip_duration_s"] == 0.5
+    assert capped["content"][1]["resource"]["uri"] != resource["resource"]["uri"]
+    repeated = server.call(request)
+    assert repeated["content"][1] == resource
+    single = server.call({"name": "ReadMedia", "arguments": {"path": str(source), "max_frames": 1}})
+    assert single["isError"] is False and single["content"][1]["type"] == "image"
+    assert source.read_bytes() == original
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-threads",
+            "1",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=white:s=80x48:r=4",
+            "-frames:v",
+            "4",
+            "-c:v",
+            "libx264rgb",
+            "-crf",
+            "0",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "rgb24",
+            str(source),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    edited_source = source.read_bytes()
+    changed = server.call(request)
+    assert changed["isError"] is False
+    assert changed["content"][1]["resource"]["uri"] != resource["resource"]["uri"]
+    assert source.read_bytes() == edited_source
 
 
 def test_tool_description_uses_the_configured_byte_allowance(monkeypatch: pytest.MonkeyPatch) -> None:

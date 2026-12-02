@@ -254,7 +254,7 @@ if not LOG.handlers:
 
 
 def _hermes_message_content(content: str | list[dict[str, Any] | BaseModel]) -> str | list[dict[str, Any]]:
-    """Keep images and text in order using Hermes' Chat Completions content format.
+    """Keep media and text in order using Hermes' Chat Completions content format.
 
     Image data URIs have already been checked and normalized at the HTTP boundary.
     Text-only content keeps the existing concatenation behavior.
@@ -262,21 +262,30 @@ def _hermes_message_content(content: str | list[dict[str, Any] | BaseModel]) -> 
     if isinstance(content, str):
         return content
     parts = [part if isinstance(part, dict) else part.model_dump() for part in content]
-    if not any(part.get("type") == "input_image" for part in parts):
+    if not any(part.get("type") in {"input_image", "input_video"} for part in parts):
         return "".join(part.get("text", "") for part in parts)
-    return [
-        # Chat has no "original" detail; use its highest supported level.
-        {
-            "type": "image_url",
-            "image_url": {
-                "url": part["image_url"],
-                "detail": "high" if part.get("detail") == "original" else part.get("detail", "auto"),
-            },
-        }
-        if part.get("type") == "input_image"
-        else {"type": "text", "text": part.get("text", "")}
-        for part in parts
-    ]
+    converted = []
+    for part in parts:
+        if part.get("type") == "input_image":
+            # Chat has no "original" detail; use its highest supported level.
+            converted.append(
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": part["image_url"],
+                        "detail": "high" if part.get("detail") == "original" else part.get("detail", "auto"),
+                    },
+                }
+            )
+        elif part.get("type") == "input_video":
+            source = part["video_url"] if "video_url" in part else part["video"]
+            url = source.get("url") if isinstance(source, dict) else source
+            if not isinstance(url, str) or not url:
+                raise ValueError("Hermes input_video requires a non-empty video URL")
+            converted.append({"type": "video_url", "video_url": {"url": url}})
+        else:
+            converted.append({"type": "text", "text": part.get("text", "")})
+    return converted
 
 
 def _split_input_to_user_and_history(input_items) -> tuple[str | list[dict[str, Any]], list[dict], Optional[str]]:
@@ -316,6 +325,12 @@ class HermesAgentConfig(BaseResponsesAPIAgentConfig):
     concurrency: int = 32
     max_turns: int = 90
     max_tokens: Optional[int] = None
+    video_input: bool = Field(
+        default=False, description="Enable video observations and MP4 MCP resources for a video-capable model server."
+    )
+    video_max_bytes: int = Field(
+        default=64 * 1024**2, gt=0, le=1024**3, description="Maximum decoded MP4 bytes in one MCP tool result."
+    )
     enabled_toolsets: Optional[list[str]] = None
     disabled_toolsets: Optional[list[str]] = None
     temperature: float | None = None
@@ -728,6 +743,8 @@ class HermesAgent(SimpleResponsesAPIAgent):
         return {
             "agent_session_id": agent_session_id,
             "chat_template_kwargs_enabled": self.config.chat_template_kwargs_enabled,
+            "video_input": self.config.video_input,
+            "video_max_bytes": self.config.video_max_bytes,
             "config_yaml": self._build_config(mcp_accesses),
             "disabled_toolsets": self.config.disabled_toolsets,
             "enabled_toolsets": enabled_toolsets,
@@ -876,6 +893,12 @@ class HermesAgent(SimpleResponsesAPIAgent):
             for part in item.content:
                 part_type = part.get("type") if isinstance(part, dict) else getattr(part, "type", None)
                 if part_type in ("input_text", "output_text"):
+                    continue
+                if part_type == "input_video":
+                    if not self.config.video_input:
+                        raise HTTPException(422, "Hermes input_video requires video_input=true")
+                    if item.role != "user":
+                        raise HTTPException(422, "Hermes accepts video input only in user messages")
                     continue
                 if part_type != "input_image":
                     raise HTTPException(422, f"Hermes does not support content part {part_type!r}")

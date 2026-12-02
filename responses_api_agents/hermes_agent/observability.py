@@ -49,6 +49,27 @@ def _input_image(part: Any) -> dict[str, str] | None:
     return {"type": "input_image", "image_url": url, "detail": detail or "auto"}
 
 
+def _input_media(part: Any) -> dict[str, str] | None:
+    image = _input_image(part)
+    if image is not None:
+        return image
+    if not isinstance(part, dict) or part.get("type") not in {"input_video", "video_url"}:
+        return None
+    source = part.get("video_url", part.get("video"))
+    url = source.get("url") if isinstance(source, dict) else source
+    if not isinstance(url, str) or not url:
+        return None
+    return {"type": "input_video", "video_url": url}
+
+
+def _media_content(content: Any) -> Any:
+    if isinstance(content, list):
+        media = [_input_media(part) for part in content]
+        if any(media):
+            return [item or {"type": "input_text", "text": _text([part])} for part, item in zip(content, media)]
+    return _text(content)
+
+
 def normalize_hermes_messages(messages: Iterable[Any], *, id_prefix: str = "hermes") -> list[NeMoGymResponseInputItem]:
     """Convert a Hermes conversation to ordered Gym Responses items."""
     output: list[NeMoGymResponseInputItem] = []
@@ -59,12 +80,7 @@ def normalize_hermes_messages(messages: Iterable[Any], *, id_prefix: str = "herm
         if role in {"system", "user", "developer"}:
             raw_content = message.get("content")
             if role == "user" and isinstance(raw_content, list):
-                images = [_input_image(part) for part in raw_content]
-                if any(images):
-                    content = [
-                        image or {"type": "input_text", "text": _text([part])}
-                        for part, image in zip(raw_content, images)
-                    ]
+                content = _media_content(raw_content)
             output.append(NeMoGymEasyInputMessage(role=role, content=content))
         elif role == "assistant":
             reasoning = message.get("reasoning")
@@ -105,7 +121,7 @@ def normalize_hermes_messages(messages: Iterable[Any], *, id_prefix: str = "herm
             output.append(
                 NeMoGymFunctionCallOutput(
                     call_id=str(message.get("tool_call_id") or ""),
-                    output=content,
+                    output=_media_content(message.get("content")),
                     status="completed",
                 )
             )

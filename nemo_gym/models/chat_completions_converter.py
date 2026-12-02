@@ -351,6 +351,7 @@ class ChatCompletionsConverter(BaseModel):
     # default: OpenAI's chat tool messages carry text only, so such an output fails the conversion, or
     # becomes a text placeholder with ``drop_unrepresentable_request_fields``.
     inline_tool_output_images: bool = False
+    inline_tool_output_videos: bool = False
 
     THINK_TAG_PATTERN: ClassVar = re.compile(r"<think>(.*?)</think>", re.DOTALL)
     THINKING_BLOCKS_PREFIX: ClassVar[str] = "gym.thinking_blocks.v1:"
@@ -672,14 +673,13 @@ class ChatCompletionsConverter(BaseModel):
         if isinstance(output, str):
             content = output
         elif isinstance(output, list):
-            # Chat tool messages carry text only in OpenAI's API, so every other part type fails the
-            # conversion. Image parts are the exception: `inline_tool_output_images` keeps each one as an
-            # image part, which engines such as vLLM accept, and otherwise
-            # `drop_unrepresentable_request_fields` replaces it with a text placeholder that keeps its
-            # position in the tool's output.
+            # vLLM accepts media in tool messages. Each modality needs an explicit backend opt-in;
+            # unsupported video must fail rather than lose the observation during conversion.
             representable_types = {"input_text"}
             if self.inline_tool_output_images or drop_unrepresentable_request_fields:
                 representable_types.add("input_image")
+            if self.inline_tool_output_videos:
+                representable_types.add("input_video")
             unsupported_types = sorted(
                 {part.get("type", "<missing>") for part in output if part.get("type") not in representable_types}
             )
@@ -700,6 +700,8 @@ class ChatCompletionsConverter(BaseModel):
             content = [
                 {"type": "text", "text": part["text"]}
                 if part["type"] == "input_text"
+                else self._input_video_to_chat(part)
+                if part["type"] == "input_video"
                 else self._tool_output_image_to_chat(
                     part, drop_unrepresentable_request_fields=drop_unrepresentable_request_fields
                 )
@@ -734,6 +736,17 @@ class ChatCompletionsConverter(BaseModel):
             # asks view_image for it; "high" is the closest chat level.
             part = {**part, "detail": "high"}
         return self._input_image_to_chat(part)
+
+    @staticmethod
+    def _input_video_to_chat(part: dict) -> dict:
+        """Preserve a Responses video source as a vLLM video content part."""
+        source_key = "video_url" if "video_url" in part else "video"
+        video_url = part[source_key]
+        if isinstance(video_url, dict):
+            video_url = video_url.get("url", "")
+        if not isinstance(video_url, str) or not video_url:
+            raise ValueError(f"input_video.{source_key} requires a non-empty URL")
+        return {"type": "video_url", "video_url": {"url": video_url}}
 
     @staticmethod
     def _input_image_to_chat(part_param: dict[str, Any]) -> NeMoGymChatCompletionContentPartImageParam:
@@ -782,13 +795,7 @@ class ChatCompletionsConverter(BaseModel):
                     case "input_image":
                         converted_parts.append(self._input_image_to_chat(part_param))
                     case "input_video":
-                        source_key = "video_url" if "video_url" in part_param else "video"
-                        video_url = part_param[source_key]
-                        if isinstance(video_url, dict):
-                            video_url = video_url.get("url", "")
-                        if not video_url:
-                            raise ValueError(f"input_video.{source_key} requires a non-empty URL")
-                        converted_parts.append({"type": "video_url", "video_url": {"url": video_url}})
+                        converted_parts.append(self._input_video_to_chat(part_param))
                     case _:
                         raise NotImplementedError(f"Unsupported part param type: {part_param['type']}")
             content = converted_parts
@@ -1385,10 +1392,13 @@ class ChatCompletionsConverter(BaseModel):
 
     @staticmethod
     def _chat_tool_content_part_to_responses(part: Dict[str, Any]) -> Dict[str, Any]:
-        """A Chat tool message's text or image part as the matching ``function_call_output`` part."""
+        """A Chat tool message's text, image or video as the matching Responses content part."""
         if part["type"] == "image_url":
             image_url = part["image_url"]
             return {"type": "input_image", "image_url": image_url["url"], "detail": image_url.get("detail", "auto")}
+        if part["type"] == "video_url":
+            source = part["video_url"]
+            return {"type": "input_video", "video_url": source["url"] if isinstance(source, dict) else source}
         return {"type": "input_text", "text": part["text"]}
 
     def chat_completions_messages_to_responses_items(

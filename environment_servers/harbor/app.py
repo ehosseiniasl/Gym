@@ -44,8 +44,10 @@ settings), retryable when the sandbox provider failed.
 """
 
 import asyncio
+import hashlib
 import logging
 import math
+import re
 import shutil
 import tempfile
 from contextlib import asynccontextmanager, nullcontext
@@ -314,6 +316,14 @@ class ComposeVariable(BaseModel):
         return self
 
 
+class HarborWorkdirOverlayFile(BaseModel):
+    """An operator-pinned small helper, independent of the benchmark's immutable task folder."""
+
+    model_config = ConfigDict(extra="forbid")
+    path: Path
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class HarborTasksetConfig(BaseModel):
     """Where one taskset's folders live and which digest each task was materialized with.
 
@@ -329,6 +339,26 @@ class HarborTasksetConfig(BaseModel):
     paths: dict[str, str] = Field(default_factory=dict)
     dataset_digest: str | None = None
     dataset_toml_digest: str | None = None
+    # Replace only already-shipped workdir helpers after upload and before setup.sh.
+    # The original task digest, fixtures, instructions and verifier are never rewritten.
+    workdir_overlay_files: dict[str, HarborWorkdirOverlayFile] = Field(default_factory=dict)
+    workdir_setup_env: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_deployment_overlay(self) -> "HarborTasksetConfig":
+        for name in self.workdir_overlay_files:
+            relative = Path(name)
+            if (
+                not name
+                or not relative.parts
+                or relative.is_absolute()
+                or ".." in relative.parts
+                or str(relative) != name
+            ):
+                raise ValueError("workdir_overlay_files keys must be normalized relative file paths")
+        if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in self.workdir_setup_env):
+            raise ValueError("workdir_setup_env requires valid environment variable names")
+        return self
 
 
 class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
@@ -575,7 +605,18 @@ class HarborEnvironmentServer(
         # Each taskset's dataset-level TaskData (task_data.py beside its task folders), imported once here: None
         # for a dataset that ships none, or the error that keeps every episode of the taskset from seeding.
         self._task_data_schemas: dict[str, TaskDataSchema | TaskDataError | None] = {}
+        self._workdir_overlays: dict[str, dict[str, bytes]] = {}
         for name, taskset in self.config.tasksets.items():
+            pinned_files = {}
+            for relative, reference in taskset.workdir_overlay_files.items():
+                with reference.path.open("rb") as stream:
+                    raw = stream.read(8 * 1024**2 + 1)
+                if len(raw) > 8 * 1024**2 or hashlib.sha256(raw).hexdigest() != reference.sha256:
+                    raise ValueError(
+                        f"Taskset {name!r}: deployment helper {relative!r} exceeds 8 MiB or changed digest"
+                    )
+                pinned_files[relative] = raw
+            self._workdir_overlays[name] = pinned_files
             try:
                 self._task_data_schemas[name] = load_task_data_schema(Path(taskset.folder))
             except TaskDataError as exc:

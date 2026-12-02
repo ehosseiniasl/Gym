@@ -761,6 +761,14 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "sent as `high`. Requires `is_responses_native: false`."
         ),
     )
+    inline_tool_output_videos: bool = Field(
+        default=False,
+        description=(
+            "Preserve each input_video part of a Responses tool result as a video_url part of the vLLM chat "
+            "tool message. Requires a video-capable chat backend with is_responses_native=false and "
+            "use_completions_api=false. Video observations are rejected when this option is disabled."
+        ),
+    )
 
     # Whether or not the model can generate a reasoning output, and called again to produce additional reasoning output.
     sequential_reasoning_allowed: bool = True
@@ -879,6 +887,7 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             for option in (
                 "forward_unvalidated_reasoning_effort",
                 "inline_tool_output_images",
+                "inline_tool_output_videos",
                 "preserve_thinking_blocks",
                 "stream_keepalive_s",
             ):
@@ -895,6 +904,10 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             raise ValueError(
                 "inline_tool_output_images requires use_completions_api=false: /v1/completions takes text-only "
                 "messages, so every inlined image would be refused"
+            )
+        if self.inline_tool_output_videos and self.use_completions_api:
+            raise ValueError(
+                "inline_tool_output_videos requires use_completions_api=false: /v1/completions takes text-only messages"
             )
         if self.preserve_thinking_blocks and self.use_completions_api:
             raise ValueError(
@@ -1239,6 +1252,7 @@ class VLLMModel(SimpleResponsesAPIModel):
             preserve_thinking_blocks=self.config.preserve_thinking_blocks,
             custom_tool_strategy=self.config.custom_tool_strategy,
             inline_tool_output_images=self.config.inline_tool_output_images,
+            inline_tool_output_videos=self.config.inline_tool_output_videos,
         )
 
     def model_post_init(self, context):

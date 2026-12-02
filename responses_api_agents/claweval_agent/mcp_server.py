@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Episode-local MCP media tools for the ClawEval OpenCode sandbox."""
+"""Episode-local MCP media tools for the ClawEval task sandbox."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
 
 from PIL import Image
@@ -43,6 +44,16 @@ def _media_output_budget(value: str | None) -> int:
 
 MAX_MEDIA_OUTPUT_BYTES = _media_output_budget(os.environ.get("CLAW_MEDIA_MAX_OUTPUT_BYTES"))
 MAX_SCREEN_DIMENSION = 4096
+
+
+def _video_output_mode(value: str | None) -> Literal["images", "video"]:
+    """Select the deployment's video representation without changing tool arguments."""
+    if value is None or value == "images":
+        return "images"
+    if value == "video":
+        return "video"
+    raise ValueError("CLAW_MEDIA_VIDEO_OUTPUT must be images or video")
+
 
 READ_MEDIA_SCHEMA = {
     "type": "object",
@@ -161,6 +172,7 @@ def _probe(path: Path) -> dict:
 
 class MediaServer:
     def __init__(self) -> None:
+        self.video_output_mode = _video_output_mode(os.environ.get("CLAW_MEDIA_VIDEO_OUTPUT"))
         self.calls = 0
         self.errors = 0
         self.frames = 0
@@ -239,7 +251,10 @@ class MediaServer:
             raise ValueError("start_time must be within the video")
         end = duration if end is None else min(end, duration)
         key = hashlib.sha256(
-            json.dumps([str(path), path.stat().st_mtime_ns, start, end, fps, count, width, height]).encode()
+            json.dumps(
+                [str(path), path.stat().st_mtime_ns, start, end, fps, count, width, height]
+                + (["video"] if self.video_output_mode == "video" else [])
+            ).encode()
         ).hexdigest()
         destination = STATE_DIR / "frames" / key
         destination.mkdir(parents=True, exist_ok=True)
@@ -259,7 +274,12 @@ class MediaServer:
                     "-t",
                     str(end - start),
                     "-vf",
-                    f"fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease",
+                    (
+                        f"fps={fps},scale=w='min(iw,{width})':h='min(ih,{height})':"
+                        "force_original_aspect_ratio=decrease"
+                        if self.video_output_mode == "video"
+                        else f"fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease"
+                    ),
                     "-frames:v",
                     str(count),
                     "-filter_threads",
@@ -279,6 +299,92 @@ class MediaServer:
         output_bytes = sum(frame.stat().st_size for frame in frames)
         if output_bytes > MAX_MEDIA_OUTPUT_BYTES:
             raise ValueError(f"Media output exceeds the {MAX_MEDIA_OUTPUT_BYTES}-byte tool budget")
+        if self.video_output_mode == "video" and len(frames) > 1:
+            clip = destination / "observation.mp4"
+            if not clip.is_file():
+                temporary = destination / "observation.partial.mp4"
+                try:
+                    subprocess.run(
+                        [
+                            "ffmpeg",
+                            "-nostdin",
+                            "-v",
+                            "error",
+                            "-y",
+                            "-threads",
+                            "1",
+                            "-framerate",
+                            str(fps),
+                            "-start_number",
+                            "1",
+                            "-i",
+                            str(destination / "%03d.png"),
+                            "-frames:v",
+                            str(len(frames)),
+                            "-an",
+                            "-c:v",
+                            "libx264rgb",
+                            "-threads",
+                            "1",
+                            "-crf",
+                            "0",
+                            "-preset",
+                            "ultrafast",
+                            "-pix_fmt",
+                            "rgb24",
+                            "-movflags",
+                            "+faststart",
+                            "-fs",
+                            str(MAX_MEDIA_OUTPUT_BYTES + 1),
+                            str(temporary),
+                        ],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=180,
+                    )
+                    if temporary.stat().st_size > MAX_MEDIA_OUTPUT_BYTES:
+                        raise ValueError(f"Media output exceeds the {MAX_MEDIA_OUTPUT_BYTES}-byte tool budget")
+                    self._verify_clip(temporary, len(frames))
+                    temporary.replace(clip)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            geometry = self._verify_clip(clip, len(frames))
+            if clip.stat().st_size > MAX_MEDIA_OUTPUT_BYTES:
+                raise ValueError(f"Media output exceeds the {MAX_MEDIA_OUTPUT_BYTES}-byte tool budget")
+            raw = clip.read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            metadata = {
+                "source_start_time_s": start,
+                "source_end_time_s": min(end, start + len(frames) / fps),
+                "requested_end_time_s": end,
+                "clip_duration_s": len(frames) / fps,
+                "sampling_fps": fps,
+                "frame_count": len(frames),
+                "width": geometry["width"],
+                "height": geometry["height"],
+                "sha256": digest,
+            }
+            self.frames += len(frames)
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Video observation; clip timestamps are relative to source_start_time_s: "
+                        + json.dumps(metadata, sort_keys=True),
+                    },
+                    {
+                        "type": "resource",
+                        "resource": {
+                            "uri": f"urn:nemo-gym:video:{digest}",
+                            "mimeType": "video/mp4",
+                            "blob": base64.b64encode(raw).decode(),
+                        },
+                    },
+                ],
+                "isError": False,
+                "_meta": {"nemo.gym.video": metadata},
+            }
         images = [_image(frame) for frame in frames]
         self.frames += len(images)
         return {
@@ -294,6 +400,33 @@ class MediaServer:
             ],
             "isError": False,
         }
+
+    @staticmethod
+    def _verify_clip(path: Path, expected_frames: int) -> dict:
+        """Reject a truncated encoding instead of silently shortening an observation."""
+        completed = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-count_frames",
+                "-show_entries",
+                "stream=width,height,nb_read_frames",
+                "-of",
+                "json",
+                str(path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        stream = json.loads(completed.stdout)["streams"][0]
+        if int(stream["nb_read_frames"]) != expected_frames:
+            raise ValueError("Encoded clip frame count differs from the selected observation")
+        return stream
 
     def browser_screenshot(self, args: dict) -> dict:
         url = args.get("url")
@@ -391,7 +524,13 @@ class MediaServer:
                             "returning at most max_frames visual frames. Supports up to 256 frames "
                             f"per call, a 4096-frame episode budget, and {MAX_MEDIA_OUTPUT_BYTES // (1024**2)} MiB "
                             "of image data per call. "
-                            "Audio and PDF decoding are unavailable in this environment."
+                            + (
+                                "Video results use embedded video/mp4 resources with source-time metadata; "
+                                "the consuming harness must support video resources. "
+                                if self.video_output_mode == "video"
+                                else ""
+                            )
+                            + "Audio and PDF decoding are unavailable in this environment."
                         ),
                         "inputSchema": READ_MEDIA_SCHEMA,
                     },
