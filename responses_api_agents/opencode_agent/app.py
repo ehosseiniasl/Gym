@@ -815,6 +815,9 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
         default=False, description="Preserve MP4 MCP observations as native video using OpenCode 1.19.6."
     )
     video_max_bytes: int = Field(default=64 * 1024**2, gt=0, le=1024**3)
+    sandbox_read_video: bool = Field(
+        default=False, description="Present an episode-local ReadMedia video tool in the task sandbox."
+    )
     system_prompt: Optional[str] = None
     system_prompt_mode: Literal["append", "replace"] = "append"
     timeout: int = 900
@@ -898,6 +901,8 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
 
     @model_validator(mode="after")
     def _validate_prompt_agent(self) -> Self:
+        if self.sandbox_read_video and not self.video_input:
+            raise ValueError("sandbox_read_video requires video_input")
         if self.system_prompt_mode == "replace" and any(
             arg == "--agent" or arg.startswith("--agent=") for arg in self.extra_args
         ):
@@ -2247,7 +2252,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             state.harness_session_id = roots[0]
             state.message_ids = await asyncio.to_thread(stored_message_ids, database)
 
-    def _granted_mcp_servers(self, request: AgentSeedSessionRequest) -> tuple[dict[str, Any], dict[str, list[str]]]:
+    def _granted_mcp_servers(
+        self, request: AgentSeedSessionRequest, *, persistent_directory: str | None = None
+    ) -> tuple[dict[str, Any], dict[str, list[str]]]:
         """OpenCode ``mcp`` entries for a session's MCP tool grants, and the grant names by requirement.
 
         The model sees each grant's tools as ``<grant>_<tool>``. OpenCode connects when the run starts and leaves a
@@ -2272,6 +2279,17 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 entry["timeout"] = round(self.config.mcp_tool_timeout_seconds * 1000)
             servers[access.name] = entry
             grants["required" if access.required else "optional"].append(access.name)
+        if self.config.sandbox_read_video and persistent_directory is not None:
+            if "video" in servers:
+                raise AgentSeedRejectedError("The video tool name is reserved for sandbox_read_video")
+            servers["video"] = {
+                "type": "local",
+                "command": ["python3", f"{persistent_directory}/local_video_tool.py"],
+                "environment": {"CLAW_MEDIA_MAX_OUTPUT_BYTES": str(self.config.video_max_bytes)},
+                "enabled": True,
+                "timeout": 180000,
+            }
+            grants["required"].append("video")
         return servers, grants
 
     @staticmethod
@@ -2405,6 +2423,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             await sandbox.upload(TASK_ENVIRONMENT_PLUGIN_SOURCE, f"{directory}/{TASK_ENVIRONMENT_PLUGIN_FILE}")
             if self.config.video_input:
                 await sandbox.upload(NATIVE_VIDEO_PLUGIN_SOURCE, f"{directory}/{NATIVE_VIDEO_PLUGIN_FILE}")
+            if self.config.sandbox_read_video:
+                tool_source = Path(__file__).with_name("local_video_tool.py")
+                reader_source = tool_source.parents[1] / "claweval_agent" / "mcp_server.py"
+                await sandbox.upload(tool_source, f"{directory}/{tool_source.name}")
+                await sandbox.upload(reader_source, f"{directory}/{reader_source.name}")
             if self.config.output_token_policy == "remaining_context":
                 await sandbox.upload(
                     Path(__file__).with_name(_REMAINING_CONTEXT_PLUGIN), f"{directory}/{_REMAINING_CONTEXT_PLUGIN}"
@@ -3220,7 +3243,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             if "temperature" in sampling:
                 # OpenCode sends temperature only for models that declare the capability.
                 config["provider"]["nemo_gym"]["models"][model_id]["temperature"] = True
-        mcp_servers, mcp_grants = self._granted_mcp_servers(state.request)
+        mcp_servers, mcp_grants = self._granted_mcp_servers(
+            state.request, persistent_directory=state.persistent_directory
+        )
         if mcp_servers:
             config["mcp"] = mcp_servers
         # System instructions are separate from the user's task and applied to every OpenCode model turn.
@@ -3421,7 +3446,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             state.observations = observations
         observations.gaps.extend(state.take_export_gaps())
         mcp_unconfirmed = None
-        mcp_servers, mcp_grants = self._granted_mcp_servers(state.request)
+        mcp_servers, mcp_grants = self._granted_mcp_servers(
+            state.request, persistent_directory=state.persistent_directory
+        )
         if mcp_servers and not isinstance(failure, asyncio.CancelledError):
             error, mcp_unconfirmed = await self._check_mcp_grants(state, mcp_grants, observations)
         # Required Gym MCP tools that did not connect, or (below) were never confirmed: a setup failure.

@@ -18,9 +18,6 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from PIL import Image
-
-
 WORKSPACE = Path("/workspace").resolve()
 STATE_DIR = WORKSPACE / ".claw_tools"
 # Explicit sandbox budgets, separate from the SFT tool's seven arguments. A
@@ -116,6 +113,8 @@ def _screen_dimensions(value: object) -> tuple[int, int]:
 
 
 def _image(path: Path, *, screen_size: tuple[int, int] | None = None) -> dict:
+    from PIL import Image
+
     if path.stat().st_size > MAX_MEDIA_OUTPUT_BYTES:
         raise ValueError(f"Media output exceeds the {MAX_MEDIA_OUTPUT_BYTES}-byte tool budget")
     raw = path.read_bytes()
