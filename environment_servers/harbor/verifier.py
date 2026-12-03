@@ -1430,6 +1430,7 @@ class HarborVerificationMixin:
             agent_version=__version__,
             model_name=agent_response.model,
             usage=usage,
+            describe_tool_media=self.config.describe_tool_media_in_atif,
         )
         return encode_atif_trajectory(trajectory)
 

@@ -364,6 +364,9 @@ class HarborTasksetConfig(BaseModel):
 class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
     model_config = ConfigDict(extra="forbid")
 
+    describe_tool_media_in_atif: bool = Field(
+        default=False, description="Record tool images and videos as ordered source fingerprints in verifier ATIF."
+    )
     # The harness that works in the sandbox; it receives a ``SandboxAccess`` when its session is seeded.
     agent_server: AgentServerRef
     # Whether a failed agent response the harness classified is verified, retried or failed ungraded.

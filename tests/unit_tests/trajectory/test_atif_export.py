@@ -49,7 +49,7 @@ def _function_call(call_id: str, name: str, arguments: dict[str, Any]) -> dict[s
     }
 
 
-def _function_output(call_id: str, output: str) -> dict[str, Any]:
+def _function_output(call_id: str, output: str | list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "type": "function_call_output",
         "call_id": call_id,
@@ -1858,6 +1858,33 @@ def _transcript(input_items, output_items, **kwargs) -> AtifTrajectoryV1_7:
         agent_version="1.2.3",
         **kwargs,
     )
+
+
+def test_live_verifier_preserves_tool_media_identity_without_embedding_payload() -> None:
+    clip = "data:video/mp4;base64,YQ=="
+    image = "data:image/png;base64,Yg=="
+    output = [
+        _function_call("clip_call", "ReadMedia", {"path": "clip.mp4"}),
+        _function_output(
+            "clip_call",
+            [
+                {"type": "input_text", "text": "Source time 12–14s"},
+                {"type": "input_video", "video_url": clip},
+                {"type": "input_image", "image_url": image, "detail": "auto"},
+            ],
+        ),
+    ]
+    with pytest.raises(AtifExportError, match="only text content parts"):
+        _transcript("Inspect the clip.", output)
+    trajectory = _transcript("Inspect the clip.", output, describe_tool_media=True)
+    [observation] = trajectory.steps[-1].observation.results
+    assert observation.source_call_id == "clip_call"
+    assert observation.content == "Source time 12–14s"
+    assert observation.extra["nemo_gym"]["media"] == [
+        {"part_index": 1, "modality": "video", "source_sha256": hashlib.sha256(clip.encode()).hexdigest()},
+        {"part_index": 2, "modality": "image", "source_sha256": hashlib.sha256(image.encode()).hexdigest()},
+    ]
+    assert clip not in trajectory.model_dump_json() and image not in trajectory.model_dump_json()
 
 
 def test_transcript_to_atif_groups_tool_calls_with_their_outputs_and_keeps_reasoning() -> None:
