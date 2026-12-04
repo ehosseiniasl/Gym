@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 HARNESS_NAMES = ("opencode", "codex", "hermes")
 HARNESS_ROUTING_VERSION = "benchmark-harness-v1"
+SINGLE_HARNESS_ROUTING_VERSION = "benchmark-single-harness-v1"
 HarnessName = Literal["opencode", "codex", "hermes"]
 
 
@@ -25,7 +26,7 @@ class HarnessRoutingMetadata(BaseModel):
     dataset: str = Field(min_length=1)
     env: str = Field(min_length=1)
     task_type: Literal["agentic", "non_agentic"]
-    routing_version: Literal["benchmark-harness-v1"] = HARNESS_ROUTING_VERSION
+    routing_version: Literal["benchmark-harness-v1", "benchmark-single-harness-v1"] = HARNESS_ROUTING_VERSION
     routing_seed: int = Field(default=0, strict=True, ge=0)
     group_index: int | None = Field(default=None, strict=True, ge=0)
     group_id: str | None = Field(default=None, min_length=1)
@@ -40,7 +41,9 @@ class HarnessRoutingMetadata(BaseModel):
             return self
         if self.group_index is None:
             raise ValueError("Agentic tasks require a prepared within-benchmark group_index")
-        expected = HARNESS_NAMES[(self.group_index + self.routing_seed) % len(HARNESS_NAMES)]
+        if self.routing_version == SINGLE_HARNESS_ROUTING_VERSION and self.selected_harness is None:
+            raise ValueError("A single-harness route requires an explicit harness")
+        expected = self.select().selected_harness
         if self.selected_harness is not None and self.selected_harness != expected:
             raise ValueError("Selected harness differs from the prepared prompt-group route")
         if self.executed_harness is not None and self.executed_harness != self.selected_harness:
@@ -49,7 +52,7 @@ class HarnessRoutingMetadata(BaseModel):
 
     def select(self) -> HarnessRoutingMetadata:
         """Select once from the prepared benchmark ordinal, independent of replicas and retries."""
-        if self.task_type == "non_agentic":
+        if self.task_type == "non_agentic" or self.routing_version == SINGLE_HARNESS_ROUTING_VERSION:
             return self.model_copy()
         assert self.group_index is not None
         selected = HARNESS_NAMES[(self.group_index + self.routing_seed) % len(HARNESS_NAMES)]

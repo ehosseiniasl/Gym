@@ -36,7 +36,7 @@ from nemo_gym.core import (
     model_sampling_from_run_body,
     skips_token_capture,
 )
-from nemo_gym.core.harness_routing import HarnessRoutingMetadata
+from nemo_gym.core.harness_routing import SINGLE_HARNESS_ROUTING_VERSION, HarnessRoutingMetadata
 from nemo_gym.data.tasks.harbor import HarborTask, HarborTaskInput, materialize_task
 from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.server_runtime import CleanupContext
@@ -186,11 +186,15 @@ class UnifiedVideoHarborServer(_VideoTaskHarbor):
 
     def agent_server_for_episode(self, request: HarborEpisodeRequest) -> AgentServerRef:
         harness = request.harness if isinstance(request, UnifiedVideoEpisodeRequest) else None
+        routing = request.harness_routing if isinstance(request, UnifiedVideoEpisodeRequest) else None
         if isinstance(request, UnifiedVideoEpisodeRequest) and self.config.require_harness_routing:
-            if request.harness_routing is None or request.harness_routing.group_id is None:
+            if routing is None or routing.group_id is None:
                 raise HTTPException(422, "A checkpointed prompt-group harness route is required")
-            if request.harness_routing.env != self.config.name:
+            if routing.env != self.config.name:
                 raise HTTPException(422, "Harness routing must name the actual environment")
+        if routing is not None and routing.routing_version == SINGLE_HARNESS_ROUTING_VERSION:
+            if set(self.config.harness_agents) != {harness}:
+                raise HTTPException(422, "A single-harness route must match the environment's only configured harness")
         if harness is None:
             return self.config.agent_server
         if harness not in self.config.harness_agents:

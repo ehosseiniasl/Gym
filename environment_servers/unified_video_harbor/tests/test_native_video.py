@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from environment_servers.harbor.app import HarborEnvironmentServer
@@ -30,7 +31,7 @@ from environment_servers.unified_video_harbor.app import (
     _VideoTaskHarbor,
 )
 from nemo_gym.core import ModelCallSampling, NgFailureEvent, encode_model_sampling
-from nemo_gym.core.harness_routing import HarnessRoutingMetadata
+from nemo_gym.core.harness_routing import SINGLE_HARNESS_ROUTING_VERSION, HarnessRoutingMetadata
 from nemo_gym.data.tasks.harbor import HarborMCPServer, load_task, materialize_task
 from nemo_gym.rollouts.rollout_collection import _episode_record, _episode_request_body
 from nemo_gym.sandbox import SandboxExecResult
@@ -319,6 +320,32 @@ async def test_actual_native_session_lifecycle_adds_only_explicit_identity(tmp_p
     assert "/v1/agent_sessions" in paths
     assert any(path.endswith("/v1/responses") for path in paths)
     assert any(path.endswith("/close") for path in paths)
+
+
+def test_single_harness_route_requires_the_configured_singleton(tmp_path, monkeypatch):
+    server, task = unified(tmp_path, monkeypatch)
+    server.config.require_harness_routing = True
+    routing = HarnessRoutingMetadata(
+        benchmark="AVB",
+        dataset="native",
+        env=server.config.name,
+        task_type="agentic",
+        routing_version=SINGLE_HARNESS_ROUTING_VERSION,
+        routing_seed=42,
+        group_index=6725,
+        group_id="stable-prompt-group",
+        selected_harness="opencode",
+    )
+    row = episode(task).task.model_dump(mode="json") | {"_ng_rollout_id": "route-test"}
+    row["task_input"]["harness_routing"] = routing.model_dump(mode="json")
+    request = UnifiedVideoEpisodeRequest.model_validate(_episode_request_body(row))
+    assert request.harness == "opencode"
+
+    with pytest.raises(HTTPException, match="only configured harness"):
+        server.agent_server_for_episode(request)
+    agent = server.config.harness_agents["opencode"]
+    server.config.harness_agents = {"opencode": agent}
+    assert server.agent_server_for_episode(request) == agent
 
 
 @pytest.mark.asyncio
